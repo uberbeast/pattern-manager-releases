@@ -1,0 +1,33 @@
+# Starts a build again when GitHub gave up on one of its jobs: GitHub sometimes has no Mac free for
+# a while and cancels the job before it ever started ("not acquired by Runner"). Only those are
+# retried, once (a build you cancel yourself after it started is left alone). The retry publishes
+# what it builds, alongside what the first attempt already built.
+#
+# Lives in the public downloads repository, next to build.yml (copy kept in packaging/).
+name: Retry builds GitHub gave up on
+
+on:
+  workflow_run:
+    workflows: ["Build installers"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          never_started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/1/jobs" \
+            -q '[.jobs[] | select(.conclusion == "cancelled" and ((.runner_name // "") == ""))] | length')
+          echo "Jobs GitHub never started: $never_started"
+          if [ "$never_started" -gt 0 ]; then
+            gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"
+            echo "Started again: https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN"
+          fi
