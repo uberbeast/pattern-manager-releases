@@ -1,0 +1,145 @@
+# Builds Pattern Manager's installers from its (private) source repository and publishes them here,
+# where the app's "Check for updates" finds them. Builds in a public repository cost nothing.
+#
+# Started from the PC by packaging/release.py (after it publishes the Windows installer it builds
+# itself), or by hand: Actions > Build installers > Run workflow, with the version's tag.
+#
+# Needs one secret here: SOURCE_DEPLOY_KEY, the private half of a read-only deploy key on the source
+# repository. Only people who can write to this repository can start it; logs show no source code.
+name: Build installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag in the source repository, e.g. v0.2.0"
+        required: true
+      what:
+        description: "What to build"
+        type: choice
+        options: [mac, windows, all]
+        default: mac
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: uberbeast/pattern-manager
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  windows:
+    if: inputs.what == 'windows' || inputs.what == 'all'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the version matches the tag
+        shell: bash
+        run: |
+          v=$(python -c "import pattern_manager; print(pattern_manager.__version__)")
+          [ "v$v" = "$TAG" ] || { echo "Tag $TAG but __version__ is $v"; exit 1; }
+      - name: Build
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-build.txt
+          python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging/PatternManager.spec
+      - name: Installer
+        shell: pwsh
+        run: |
+          $v = python -c "import pattern_manager; print(pattern_manager.__version__)"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc "/DAppVersion=$v" packaging\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*.exe
+          retention-days: 7
+
+  mac:
+    if: inputs.what == 'mac' || inputs.what == 'all'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest          # Apple silicon (M1 and later)
+            arch: apple-silicon
+          - runner: macos-15-intel        # older Intel Macs
+            arch: intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the version matches the tag
+        run: |
+          v=$(python -c "import pattern_manager; print(pattern_manager.__version__)")
+          [ "v$v" = "$TAG" ] || { echo "Tag $TAG but __version__ is $v"; exit 1; }
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-build.txt
+          python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging/PatternManager.spec
+      - name: Disk image
+        run: |
+          v=$(python -c "import pattern_manager; print(pattern_manager.__version__)")
+          mkdir -p build/dmg
+          cp -R "dist/Pattern Manager.app" build/dmg/
+          ln -s /Applications build/dmg/Applications
+          hdiutil create -volname "Pattern Manager" -srcfolder build/dmg -ov -format UDZO \
+            "dist/Pattern Manager $v mac-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac-${{ matrix.arch }}
+          path: dist/*.dmg
+          retention-days: 7
+
+  publish:
+    # whatever was built (an Intel build failing doesn't hold back the others)
+    needs: [windows, mac]
+    if: ${{ !cancelled() && (needs.windows.result == 'success' || needs.mac.result == 'success' || needs.mac.result == 'failure') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release notes from the tag's message
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          path: source
+      - run: |
+          cd source
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git for-each-ref "refs/tags/$TAG" --format='%(contents)' > ../notes.md
+          cat ../notes.md
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l files
+          [ -n "$(ls files)" ] || { echo "Nothing was built."; exit 1; }
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" \
+              --title "Pattern Manager ${TAG#v}" --notes-file notes.md
+          fi
